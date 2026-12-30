@@ -9,15 +9,21 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 
 export const PERMISSIONS = Object.freeze({
+  metrics: ['metrics'],
+  feed: ['ingest'],
+  twin: ['execute-grant'],
   trader: ['read', 'trade'],
   risk: ['read', 'halt'],
-  operator: ['read', 'halt', 'operate'],
+  operator: ['read', 'halt', 'operate', 'metrics'],
 });
 const ID = /^[A-Za-z0-9][A-Za-z0-9_:.-]{0,127}$/;
 const MIN_KEY_LENGTH = 32;
 
 export function loadKeys(env = process.env) {
   const keys = Object.fromEntries(Object.keys(PERMISSIONS).map((role) => [role, env[`POOL_ENGINE_${role.toUpperCase()}_KEY`] || '']));
+  if (!keys.metrics) delete keys.metrics;
+  if (!keys.feed) delete keys.feed;
+  if (!keys.twin) delete keys.twin;
   for (const [role, key] of Object.entries(keys)) {
     if (key.length < MIN_KEY_LENGTH) throw new Error(`POOL_ENGINE_${role.toUpperCase()}_KEY must have at least ${MIN_KEY_LENGTH} characters.`);
   }

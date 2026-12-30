@@ -150,6 +150,10 @@ export function decideDay(state, orders, input, rules = DEFAULT_RULES) {
     canBuy = canSell = false;
     stop('risk_halt');
   }
+  if (canBuy && input.pendingExit) {
+    canBuy = false;
+    stop('lp_redemptions_pending');
+  }
   if (canBuy && input.daysToReconcile <= rules.quietDays) {
     canBuy = false;
     stop('quiet_period');
@@ -160,7 +164,7 @@ export function decideDay(state, orders, input, rules = DEFAULT_RULES) {
   }
   const pool = state.accounts[POOL];
   if (canBuy) {
-    const freeCash = pool.cash - state.held - bps(state.poolSize, rules.cashFloorBps);
+    const freeCash = pool.cash - state.held - mulDivUp(state.openingSize ?? state.poolSize, rules.cashFloorBps, 10_000);
     const costRoom = bps(state.poolSize, rules.inventoryBps) - state.cost;
     result.room = Math.max(0, Math.min(
       bps(state.unpaid, rules.dailyBuyBps),

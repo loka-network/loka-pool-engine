@@ -9,6 +9,8 @@ import {
 } from './core.mjs';
 import { withTransaction } from './db.mjs';
 import { ApiError, newId } from './errors.mjs';
+import * as lp from './lp-book.mjs';
+import { digest, sealPrediction, validateSignals } from './risk-agent.mjs';
 import { askMonitor } from './risk.mjs';
 
 const DAY_MS = 86_400_000;
@@ -314,7 +316,7 @@ export function liftHalt(db, principal, marketId) {
 
 const orderView = `id, market_id, side, face_cents, limit_e4, filled_face_cents, status, run_day::text AS run_day, created_at`;
 
-export function placeOrder(db, principal, marketId, data = {}) {
+function parseOrder(data) {
   const face = cents(data.face_cents, 'face_cents');
   const { side, limit_e4: limit } = data;
   const clientKey = String(data.client_key || '').trim();
@@ -322,40 +324,53 @@ export function placeOrder(db, principal, marketId, data = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) throw bad('limit_e4 must be 1 to 10000 (0.0001 to 1.0000).', 'INVALID_LIMIT');
   if (!clientKey || clientKey.length > 128) throw bad('client_key is required.', 'INVALID_CLIENT_KEY');
 
-  return onMarket(db, principal, 'trade', marketId, async (client, market) => {
-    const replay = (await client.query(
-      `SELECT ${orderView} FROM pool_orders WHERE market_id = $1 AND account_id = $2 AND client_key = $3`, [market.id, principal.actorId, clientKey])).rows[0];
-    if (replay) {
-      if (replay.side !== side || replay.face_cents !== face || replay.limit_e4 !== limit) throw conflict('client_key was used for a different order.', 'CLIENT_KEY_REUSED');
-      return { order: replay, idempotent: true };
-    }
-    if (market.status !== 'open') throw conflict('This market is not accepting orders.', 'MARKET_NOT_OPEN');
-
-    const acct = (await client.query('SELECT cash_cents, face_cents FROM pool_accounts WHERE market_id = $1 AND account_key = $2', [market.id, principal.actorId])).rows[0]
-      ?? { cash_cents: 0, face_cents: 0 };
-    const { rows: open } = await client.query("SELECT side, face_cents, limit_e4 FROM pool_orders WHERE market_id = $1 AND account_id = $2 AND status = 'open'", [market.id, principal.actorId]);
-    if (open.some((o) => o.side !== side)) throw conflict('Cancel your open orders on the other side first.', 'OPPOSITE_ORDER_OPEN');
-    const cost = (o) => (BigInt(o.face_cents) * BigInt(side === 'sell' ? 10_000 : o.limit_e4) + 9_999n) / 10_000n;
-    const needed = [...open, { face_cents: face, limit_e4: limit }].reduce((n, o) => n + cost(o), 0n);
-    if (needed > BigInt(side === 'sell' ? acct.face_cents : acct.cash_cents)) {
-      throw conflict(side === 'sell' ? 'You do not hold enough units.' : 'Not enough simulated cash.', 'INSUFFICIENT_BALANCE');
-    }
-    const { rows } = await client.query(
-      `INSERT INTO pool_orders (id, market_id, account_id, client_key, side, face_cents, limit_e4)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${orderView}`, [newId('ord'), market.id, principal.actorId, clientKey, side, face, limit]);
-    return { order: rows[0], idempotent: false };
-  });
+  return { face, side, limit, clientKey };
 }
 
-export async function cancelOrder(db, principal, orderId) {
+export function placeOrder(db, principal, marketId, data = {}) {
+  const order = parseOrder(data);
+  if (order.clientKey.startsWith('twin:')) throw bad('Reserved client key.', 'INVALID_CLIENT_KEY');
+  return onMarket(db, principal, 'trade', marketId, (client, market) =>
+    insertOrder(client, market, principal.actorId, order));
+}
+
+async function insertOrder(client, market, account, { face, side, limit, clientKey }) {
+  const replay = (await client.query(
+    `SELECT ${orderView} FROM pool_orders WHERE market_id = $1 AND account_id = $2 AND client_key = $3`, [market.id, account, clientKey])).rows[0];
+  if (replay) {
+    if (replay.side !== side || replay.face_cents !== face || replay.limit_e4 !== limit) throw conflict('client_key was used for a different order.', 'CLIENT_KEY_REUSED');
+    return { order: replay, idempotent: true };
+  }
+  if (market.status !== 'open') throw conflict('This market is not accepting orders.', 'MARKET_NOT_OPEN');
+
+  const acct = (await client.query('SELECT cash_cents, face_cents FROM pool_accounts WHERE market_id = $1 AND account_key = $2', [market.id, account])).rows[0]
+    ?? { cash_cents: 0, face_cents: 0 };
+  const { rows: open } = await client.query("SELECT side, face_cents, limit_e4 FROM pool_orders WHERE market_id = $1 AND account_id = $2 AND status = 'open'", [market.id, account]);
+  if (open.some((o) => o.side !== side)) throw conflict('Cancel your open orders on the other side first.', 'OPPOSITE_ORDER_OPEN');
+  const cost = (o) => (BigInt(o.face_cents) * BigInt(side === 'sell' ? 10_000 : o.limit_e4) + 9_999n) / 10_000n;
+  const needed = [...open, { face_cents: face, limit_e4: limit }].reduce((n, o) => n + cost(o), 0n);
+  if (needed > BigInt(side === 'sell' ? acct.face_cents : acct.cash_cents)) {
+    throw conflict(side === 'sell' ? 'You do not hold enough units.' : 'Not enough simulated cash.', 'INSUFFICIENT_BALANCE');
+  }
+  const { rows } = await client.query(
+    `INSERT INTO pool_orders (id, market_id, account_id, client_key, side, face_cents, limit_e4, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp()) RETURNING ${orderView}`, [newId('ord'), market.id, account, clientKey, side, face, limit]);
+  return { order: rows[0], idempotent: false };
+}
+
+export async function cancelOrder(db, principal, orderId, cutoff = null) {
   requirePermission(principal, 'trade');
   const own = (await db.query('SELECT market_id FROM pool_orders WHERE id = $1 AND account_id = $2', [orderId, principal.actorId])).rows[0];
   if (!own) throw new ApiError(404, 'Order unavailable.', 'ORDER_NOT_FOUND');
   // Lock the market first so a cancellation cannot race the daily batch.
   return onMarket(db, principal, 'trade', own.market_id, async (client) => {
     const { rows } = await client.query(
-      `UPDATE pool_orders SET status = 'cancelled', updated_at = NOW() WHERE id = $1 AND status IN ('open', 'cancelled') RETURNING ${orderView}`, [orderId]);
-    if (!rows[0]) throw conflict('This order already went through a batch.', 'ORDER_CLOSED');
+      `UPDATE pool_orders SET status = 'cancelled', updated_at = NOW() WHERE id = $1
+       AND (status = 'cancelled' OR (status = 'open' AND ($2::time IS NULL OR
+         clock_timestamp() AT TIME ZONE 'UTC' <
+         ((created_at AT TIME ZONE 'UTC' - ($2::time - time '00:00'))::date + 1) + $2::time)))
+       RETURNING ${orderView}`, [orderId, cutoff]);
+    if (!rows[0]) throw conflict('This order is past cutoff or already closed.', 'ORDER_CLOSED');
     return { order: rows[0] };
   });
 }
@@ -384,7 +399,7 @@ async function readRun(client, marketId, day) {
  * Run the batch for one day. Repeating a day returns the first result.
  * The monitor can only halt the pool; see risk.mjs.
  */
-export async function runDay(db, principal, marketId, { day, monitor = null, rules = DEFAULT_RULES } = {}) {
+export async function runDay(db, principal, marketId, { day, cutoffAt = null, monitor = null, rules = DEFAULT_RULES } = {}) {
   requirePermission(principal, 'operate');
   pastOrToday(day, 'day');
   await assertEnabled(db);
@@ -393,9 +408,10 @@ export async function runDay(db, principal, marketId, { day, monitor = null, rul
   if (done) return { ...done, idempotent: true };
 
   // A monitor may take many seconds, so ask before taking any lock.
+  const dailyRevenue = await revenueWindow(db, marketId, day, rules.revenueWindowDays);
   const verdict = await askMonitor(before.status === 'open' ? monitor : null, {
     marketId, day,
-    dailyRevenue: await revenueWindow(db, marketId, day, rules.revenueWindowDays),
+    dailyRevenue,
     unpaidCents: before.unpaid_cents, shareBps: before.share_bps, trustE4: before.trust_e4, maturesOn: before.matures_on,
   });
 
@@ -405,6 +421,11 @@ export async function runDay(db, principal, marketId, { day, monitor = null, rul
     if (!['open', 'late'].includes(market.status)) throw conflict('This market is not trading.', 'MARKET_NOT_OPEN');
     if (market.last_run_day && day < market.last_run_day) throw conflict('A later day has already run.', 'DAY_OUT_OF_ORDER');
 
+    const readings = await revenueWindow(client, marketId, day, rules.revenueWindowDays);
+    if (market.status !== before.status || market.unpaid_cents !== before.unpaid_cents ||
+        market.trust_e4 !== before.trust_e4 || readings.some((x, i) => x !== dailyRevenue[i])) {
+      throw conflict('Market inputs changed during the risk check. Retry.', 'INPUTS_CHANGED');
+    }
     if (verdict.halt) {
       const { rows } = await client.query(
         `INSERT INTO pool_halts (id, market_id, source, reason, probability_bps) VALUES ($1, $2, 'monitor', $3, $4)
@@ -416,14 +437,43 @@ export async function runDay(db, principal, marketId, { day, monitor = null, rul
 
     let state = await loadState(client, market);
     if (!late) await releaseHoldbacks(client, state, marketId, day);
-    const revenue = monthlyRevenue(await revenueWindow(client, marketId, day, rules.revenueWindowDays), rules);
-    const { rows: orders } = await client.query("SELECT id, account_id, side, face_cents, limit_e4 FROM pool_orders WHERE market_id = $1 AND status = 'open' ORDER BY seq", [marketId]);
+    const revenue = monthlyRevenue(readings, rules);
+    // Orders submitted at the cutoff belong to the next auction.
+    if (cutoffAt) {
+      await client.query(
+        `UPDATE pool_orders SET status='unfilled', updated_at=NOW()
+         WHERE market_id=$1 AND status='open' AND created_at < $2::timestamptz - interval '24 hours'`,
+        [marketId, cutoffAt]);
+    }
+    const { rows: orders } = await client.query(
+      `SELECT id, account_id, side, face_cents, limit_e4 FROM pool_orders
+       WHERE market_id=$1 AND status='open' AND ($2::timestamptz IS NULL OR created_at < $2)
+       ORDER BY seq`, [marketId, cutoffAt]);
 
+    // The shadow model has no execution path to the pool. A malformed observation
+    // or failed inference must not veto a valid batch or disable baseline controls.
+    if (!late && process.env.POOL_ENGINE_RISK_AGENT !== 'off') {
+      await client.query('SAVEPOINT shadow_risk');
+      try {
+        await sealPrediction(client, { market, day, dailyRevenue: readings, orders, cutoffAt });
+      } catch {
+        await client.query('ROLLBACK TO SAVEPOINT shadow_risk');
+        await audit(client, principal, marketId, 'shadow_risk_unavailable', { day });
+      }
+      await client.query('RELEASE SAVEPOINT shadow_risk');
+    }
+    state.openingSize = Number((await client.query(
+      `SELECT COALESCE(SUM(amount_cents),0) + (SELECT COALESCE(SUM((details->>'units')::bigint),0)
+       FROM lp_capital_events WHERE market_id=$1 AND kind='subscribe') AS n FROM lp_contributions WHERE market_id=$1`, [marketId])).rows[0].n) || state.poolSize;
+    const pendingExit = (await client.query(
+      `SELECT 1 FROM lp_requests r WHERE market_id=$1 AND units >
+       COALESCE((SELECT SUM(p.units) FROM lp_payments p WHERE p.request_id=r.id),0) LIMIT 1`, [marketId])).rows.length > 0;
     const result = decideDay(state, orders.map((o) => ({ id: o.id, who: o.account_id, side: o.side, face: o.face_cents, limit: o.limit_e4 })), {
       monthRevenue: revenue,
       daysToMaturity: daysBetween(day, market.matures_on),
       daysToReconcile: daysToReconcile(day, market.reconcile_day),
       haltPool: halted,
+      pendingExit,
       late,
     }, rules);
     state = applyTrades(state, result.trades);
@@ -460,6 +510,14 @@ export async function runDay(db, principal, marketId, { day, monitor = null, rul
     }
     await saveMarket(client, marketId, state);
     await client.query('UPDATE pool_markets SET last_run_day = $2 WHERE id = $1', [marketId, day]);
+    if (pendingExit && !late && !halted) {
+      const updated = await getMarket(client, marketId);
+      const book = await lp.readBook(client, updated);
+      const quote = await lp.valuation(client, updated, state, book);
+      if (quote && !quote.redemption_block) {
+        await settleBook(client, principal, updated, book, { client_key: 'batch:' + day }, quote);
+      }
+    }
     await audit(client, principal, marketId, 'day_run', { day, trades: result.trades.length, reasons: result.reasons });
     return { ...(await readRun(client, marketId, day)), idempotent: false };
   });
@@ -499,7 +557,10 @@ export async function getMarketView(db, principal, marketId) {
     pool: {
       ...poolAcct.rows[0],
       last_nav_cents: last?.pool_nav_cents ?? null,
-      loss_split: last?.pool_nav_cents == null ? null : splitLoss(last.pool_nav_cents, m.pool_size_cents, m.first_loss_cents),
+      loss_split: last?.pool_nav_cents == null ? null : splitLoss(last.pool_nav_cents,
+        m.pool_size_cents + Number((await db.query(
+          'SELECT COALESCE(SUM(units),0) AS n FROM lp_payments WHERE market_id=$1 AND day >= $2',
+          [marketId, last.day])).rows[0].n), m.first_loss_cents),
     },
     runs: runs.rows,
     my: { ...(mine.rows[0] ?? { cash_cents: 0, face_cents: 0 }), holdbacks: held.rows, orders: orders.rows },
@@ -517,6 +578,26 @@ export async function verifyMarket(client, marketId) {
   const face = await q('SELECT COALESCE(SUM(face_cents), 0) AS n FROM pool_accounts WHERE market_id = $1');
   const held = await q("SELECT COALESCE(SUM(amount_cents), 0) AS n FROM pool_holdbacks WHERE market_id = $1 AND status = 'held'");
   const problems = [];
+  const lpDrift = await q(
+    `WITH payouts AS (
+       SELECT p.id,p.amount_cents,r.account_id FROM lp_payments p JOIN lp_requests r ON r.id=p.request_id
+       WHERE p.market_id=$1
+     ), transfers AS (
+       SELECT ref,account_key,cash_delta FROM pool_ledger WHERE market_id=$1 AND entry_type='lp_redemption'
+     )
+     SELECT COUNT(*) AS n FROM (
+       SELECT COALESCE(p.id,t.ref) FROM payouts p FULL JOIN transfers t ON t.ref=p.id
+       GROUP BY p.id,t.ref HAVING COUNT(*) <> 2 OR
+         COUNT(*) FILTER (WHERE t.account_key='pool' AND t.cash_delta=-p.amount_cents) <> 1 OR
+         COUNT(*) FILTER (WHERE t.account_key=p.account_id AND t.cash_delta=p.amount_cents) <> 1
+     ) mismatches`);
+  if (lpDrift) problems.push(`${lpDrift} LP payout(s) differ from the ledger`);
+  const contributions = await q('SELECT COALESCE(SUM(amount_cents),0) AS n FROM lp_contributions WHERE market_id=$1');
+  if (contributions) {
+    const added = await q("SELECT COALESCE(SUM((details->>'units')::bigint),0) AS n FROM lp_capital_events WHERE market_id=$1 AND kind='subscribe'");
+    const redeemed = await q('SELECT COALESCE(SUM(units),0) AS n FROM lp_payments WHERE market_id=$1');
+    if (contributions + added - redeemed !== m.pool_size_cents) problems.push('LP unit supply mismatch');
+  }
   if (drift) problems.push(`${drift} account(s) differ from the ledger`);
   if (face !== m.unpaid_cents) problems.push(`units ${face} differ from unpaid ${m.unpaid_cents}`);
   if (held !== m.pool_held_cents) problems.push(`holdbacks ${held} differ from ${m.pool_held_cents}`);
@@ -524,3 +605,245 @@ export async function verifyMarket(client, marketId) {
 }
 
 
+
+// A grant authorizes one exact instruction. The twin cannot supply order fields.
+export function grantOrder(db, principal, marketId, data) {
+  const { face, side, limit, clientKey } = parseOrder(data);
+  const { twin_id: twin, ttl_seconds: ttl } = data;
+  if (!isAccountId(twin) || !Number.isInteger(ttl) || ttl < 1 || ttl > 86400) {
+    throw bad('Provide twin_id and ttl_seconds (1-86400).', 'INVALID_GRANT');
+  }
+  return onMarket(db, principal, 'trade', marketId, async (client, market) => {
+    const args = [market.id, principal.actorId, clientKey];
+    const prior = (await client.query(
+      'SELECT * FROM pool_twin_grants WHERE market_id=$1 AND account_id=$2 AND client_key=$3', args)).rows[0];
+    if (prior) {
+      if (prior.twin_id !== twin || prior.side !== side || prior.face_cents !== face ||
+          prior.limit_e4 !== limit || prior.ttl_seconds !== ttl) {
+        throw conflict('Grant key already used.', 'CLIENT_KEY_REUSED');
+      }
+      return { grant: prior, idempotent: true };
+    }
+    if (market.status !== 'open') throw conflict('Market is closed.', 'MARKET_NOT_OPEN');
+    const { rows } = await client.query(
+      `INSERT INTO pool_twin_grants
+       (market_id,account_id,client_key,id,twin_id,side,face_cents,limit_e4,ttl_seconds,expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()+make_interval(secs => $9::integer))
+       RETURNING *`, [...args, newId('grant'), twin, side, face, limit, ttl]);
+    return { grant: rows[0], idempotent: false };
+  });
+}
+
+export function useGrant(db, principal, marketId, id, action) {
+  const revoke = action === 'revoke';
+  return onMarket(db, principal, revoke ? 'trade' : 'execute-grant', marketId, async (client, market) => {
+    const grant = (await client.query(
+      `SELECT *, expires_at <= clock_timestamp() AS expired FROM pool_twin_grants
+       WHERE id=$1 AND market_id=$2 AND ${revoke ? 'account_id' : 'twin_id'}=$3 FOR UPDATE`,
+      [id, market.id, principal.actorId])).rows[0];
+    if (!grant) throw new ApiError(404, 'Grant unavailable.', 'GRANT_NOT_FOUND');
+    if (revoke) {
+      if (grant.order_id) throw conflict('Cancel the submitted order instead.', 'ALREADY_SUBMITTED');
+      await client.query('UPDATE pool_twin_grants SET revoked=true WHERE id=$1', [id]);
+      return { revoked: true };
+    }
+    if (!grant.order_id && (grant.revoked || grant.expired)) throw conflict('Grant inactive.', 'GRANT_INACTIVE');
+    const result = await insertOrder(client, market, grant.account_id, {
+      face: grant.face_cents, side: grant.side, limit: grant.limit_e4, clientKey: 'twin:' + id,
+    });
+    if (!grant.order_id) await client.query('UPDATE pool_twin_grants SET order_id=$2 WHERE id=$1', [id, result.order.id]);
+    return result;
+  });
+}
+
+export async function orderDetails(db, principal, id) {
+  requirePermission(principal, 'trade');
+  await assertEnabled(db);
+  const { rows } = await db.query(
+    `SELECT ${orderView},
+      (SELECT twin_id FROM pool_twin_grants WHERE order_id=o.id) AS twin_id,
+      (SELECT json_agg(json_build_object('face_cents',face_cents,'price_e4',price_e4,
+        'cash_cents',cash_cents,'holdback_cents',holdback_cents,
+        'pool_trade',seller_key='pool' OR buyer_key='pool') ORDER BY created_at,id)
+       FROM pool_trades WHERE sell_order_id=o.id OR buy_order_id=o.id) AS fills
+     FROM pool_orders o WHERE id=$1 AND account_id=$2`, [id, principal.actorId]);
+  if (!rows.length) throw new ApiError(404, 'Order unavailable.', 'ORDER_NOT_FOUND');
+  return { order: { ...rows[0], fills: rows[0].fills ?? [] } };
+}
+
+// LP accounting shares the market lock and transaction with the trading ledger.
+function lpAction(action) {
+  return (db, principal, marketId, data = {}) => {
+    const operator = principal?.role === 'operator';
+    const permission = action === 'redeem' || (action === 'statement' && !operator) ? 'trade' : 'operate';
+    return onMarket(db, principal, permission, marketId, async (client, market) => {
+      const book = await lp.readBook(client, market);
+      if (action === 'register') {
+        const result = await lp.register(client, market, book, data);
+        if (!result.idempotent) await audit(client, principal, marketId, 'lp_registered', { accounts: data.contributions.length });
+        return result;
+      }
+      if (!market.pool_size_cents) throw conflict('Funded pool required.', 'MARKET_NOT_OPEN');
+      const state = await loadState(client, market);
+      const quote = await lp.valuation(client, market, state, book, action === 'preview' ? data.queue ?? [] : book.queue);
+      if (action === 'subscribe' || action === 'liquidate') {
+        if (!book.accounts.size) throw conflict('Register opening contributions first.', 'LP_NOT_REGISTERED');
+        return recordCapital(client,principal,market,book,state,quote,action,data);
+      }
+      if (book.final && action !== 'statement') throw conflict('Pool liquidated.', 'LP_FINAL');
+      if (action === 'preview') {
+        if (!quote) throw conflict('A priced batch after reconciliation is required.', 'LP_MARK_MISSING');
+        return quote;
+      }
+      if (!book.accounts.size) throw conflict('Register opening contributions first.', 'LP_NOT_REGISTERED');
+      if (action === 'statement') {
+        const mine = row => operator || row.account_id === principal.actorId;
+        const accounts = [...book.accounts.values()].filter(mine);
+        if (!accounts.length) throw new ApiError(404, 'LP account unavailable.', 'LP_NOT_FOUND');
+        const { rows: payments } = await client.query(
+          `SELECT p.*,r.account_id FROM lp_payments p JOIN lp_requests r ON r.id=p.request_id
+           WHERE p.market_id=$1 AND ($2::text IS NULL OR r.account_id=$2) ORDER BY p.created_at,p.id`,
+          [marketId, operator ? null : principal.actorId]);
+        for (const h of accounts) {
+          const senior = state.poolSize - market.first_loss_cents;
+          h.equity_cents = book.final ? 0 : !quote ? null : h.tranche === 'junior' ? quote.loka_equity_cents :
+            senior ? Number(BigInt(quote.anchor_equity_cents) * BigInt(h.units) / BigInt(senior)) : 0;
+        }
+        return { accounts, payments, requests: book.requests.filter(mine),
+          liquidated: !!book.final, capital: book.capital.map(c => operator ? c :
+            {kind:c.kind,created_at:c.created_at,allocations:c.details.allocations.filter(mine)}),
+          as_of: quote?.as_of, nav_cents: quote?.nav_cents, opening_cents: book.openingSize };
+      }
+      if (action === 'redeem') {
+        const result = await lp.requestExit(client, market, book, principal.actorId, data, quote);
+        if (!result.idempotent) await audit(client, principal, marketId, 'lp_requested', { id: result.request.id });
+        return result;
+      }
+      if (data.client_key?.startsWith?.('batch:')) throw bad('Reserved key.', 'INVALID_CLIENT_KEY');
+      return settleBook(client, principal, market, book, data, quote);
+    });
+  };
+}
+
+export const lpSubscribe = lpAction('subscribe');
+export const lpLiquidate = lpAction('liquidate');
+export const lpRegister = lpAction('register');
+export const lpPreview = lpAction('preview');
+export const lpStatement = lpAction('statement');
+export const lpRedeem = lpAction('redeem');
+export const lpSettle = lpAction('settle');
+
+async function settleBook(client, principal, market, book, data, quote) {
+  const marketId = market.id;
+  const result = await lp.settle(client, market, book, data, quote, async (owner, amount, ref) => {
+    await ensureAccount(client, marketId, owner);
+    await post(client, marketId, POOL, 'lp_redemption', { cash: -amount }, ref);
+    await post(client, marketId, owner, 'lp_redemption', { cash: amount }, ref);
+  });
+  if (!result.idempotent) await audit(client, principal, marketId, 'lp_settled',
+    { key: data.client_key, units: result.redeemed_units });
+  return result;
+}
+
+// Shadow reports are internal, never trade instructions.
+export function recordRiskObservation(db, principal, marketId, { day, signals }) {
+  pastOrToday(day, 'day');
+  if (!validateSignals(signals)) throw bad('Invalid simulated operating signals.', 'INVALID_SIGNALS');
+  return onMarket(db, principal, 'operate', marketId, async (client, market) => {
+    const prior = (await client.query(
+      'SELECT signals=$3::jsonb AS same FROM risk_observations WHERE market_id=$1 AND day=$2',
+      [marketId, day, JSON.stringify(signals)])).rows[0];
+    if (prior?.same) return { day, idempotent: true };
+    if (prior || (market.last_run_day && day <= market.last_run_day)) {
+      throw conflict('Observations for this day are sealed.', 'RISK_DAY_SEALED');
+    }
+    await client.query('INSERT INTO risk_observations(market_id,day,signals,recorded_by) VALUES ($1,$2,$3,$4)',
+      [marketId,day,JSON.stringify(signals),principal.actorId]);
+    return { day, idempotent: false };
+  });
+}
+
+export function riskReports(db, principal, marketId) {
+  return onMarket(db, principal, 'halt', marketId, async client => {
+    const { rows } = await client.query(
+      `SELECT p.payload,p.digest,p.created_at,r.finding,r.note,r.reviewer,r.created_at AS reviewed_at
+       FROM risk_predictions p LEFT JOIN risk_reviews r USING (market_id,day)
+       WHERE p.market_id=$1 ORDER BY p.day DESC LIMIT 90`, [marketId]);
+    return { reports: rows.map(({ payload, ...row }) => ({
+      ...JSON.parse(payload), ...row, verified: digest(payload) === row.digest,
+    })) };
+  });
+}
+
+export function reviewRisk(db, principal, marketId, { day, finding, note }) {
+  pastOrToday(day, 'day');
+  if (!['confirm','dismiss','investigate'].includes(finding) ||
+      typeof note !== 'string' || !note.trim() || note.length > 500) throw bad('Invalid review.', 'INVALID_REVIEW');
+  return onMarket(db, principal, 'halt', marketId, async client => {
+    const { rows } = await client.query(
+      `INSERT INTO risk_reviews(market_id,day,reviewer,finding,note)
+       SELECT market_id,day,$3,$4,$5 FROM risk_predictions WHERE market_id=$1 AND day=$2
+       ON CONFLICT DO NOTHING RETURNING finding`, [marketId,day,principal.actorId,finding,note]);
+    if (!rows.length) throw conflict('Prediction missing or already reviewed.', 'REVIEW_UNAVAILABLE');
+    return { day, finding };
+  });
+}
+
+async function recordCapital(client,principal,m,book,state,quote,kind,data) {
+  const key=data.client_key;
+  if(typeof key!=='string'||!key.trim()||key.length>128) throw bad('Invalid key.','INVALID_CLIENT_KEY');
+  const prior=(await client.query('SELECT kind,details FROM lp_capital_events WHERE market_id=$1 AND client_key=$2',[m.id,key])).rows[0];
+  if(prior) {
+    const fields=kind==='subscribe'?['amount_cents','account_id']:['recovery_cents'];
+    if(prior.kind!==kind||fields.some(f=>prior.details[f]!==data[f])) throw conflict('Key reused.','CLIENT_KEY_REUSED');
+    return {...prior.details,idempotent:true};
+  }
+  if(book.final) throw conflict('Pool liquidated.','LP_FINAL');
+  const ref=newId('capital');
+  let result;
+  if(kind==='subscribe') {
+    result=lp.subscription(m,book,quote,data);
+    await post(client,m.id,POOL,'lp_subscription',{cash:result.amount_cents},ref);
+    await client.query('UPDATE pool_markets SET pool_size_cents=pool_size_cents+$2,first_loss_cents=first_loss_cents+$3 WHERE id=$1',
+      [m.id,result.units,result.junior_units]);
+  } else {
+    if((await client.query('SELECT 1 FROM pool_halts WHERE market_id=$1 AND lifted_at IS NULL',[m.id])).rows.length)
+      throw conflict('Resolve active halt first.','LP_WINDOW_CLOSED');
+    result=lp.liquidation(m,book,state,data);
+    await post(client,m.id,POOL,'lp_recovery',{cash:result.recovery_cents},ref);
+    for(const a of result.allocations) {
+      await ensureAccount(client,m.id,a.account_id);
+      await post(client,m.id,POOL,'lp_final',{cash:-a.amount_cents},ref);
+      await post(client,m.id,a.account_id,'lp_final',{cash:a.amount_cents},ref);
+    }
+  }
+  result.ref=ref;
+  await client.query('INSERT INTO lp_capital_events(market_id,client_key,kind,details) VALUES ($1,$2,$3,$4)',
+    [m.id,key,kind,JSON.stringify(result)]);
+  await audit(client,principal,m.id,'lp_'+kind,{ref,key});
+  return {...result,idempotent:false};
+}
+
+// Provider-facing daily data. Reuse the existing revenue and risk stores atomically.
+export function ingestEnterpriseDay(db, principal, marketId, data) {
+  const { day, amount_cents: amount, source, signals }=data;
+  pastOrToday(day,'day');
+  if(data.currency!=='USD'||data.verified!==true||!isAccountId(source)||
+      !Number.isSafeInteger(amount)||amount<0||amount>MAX_CENTS||
+      (signals!==undefined&&!validateSignals(signals))) throw bad('Expected verified daily USD data.','INVALID_DAILY_FEED');
+  return onMarket(db,principal,'ingest',marketId,async (client,m)=>{
+    const prev=(await client.query('SELECT source,amount_cents FROM pool_revenue_readings WHERE market_id=$1 AND day=$2',[marketId,day])).rows[0];
+    if(prev && (prev.amount_cents!==amount || prev.source!==source)) throw conflict('Revenue mismatch.','READING_EXISTS');
+    const sig=signals && (await client.query('SELECT signals=$3::jsonb AS same FROM risk_observations WHERE market_id=$1 AND day=$2',
+      [marketId,day,JSON.stringify(signals)])).rows[0];
+    if(sig && !sig.same) throw conflict('Signals mismatch.','RISK_DAY_SEALED');
+    if(prev && (!signals||sig)) return {day,idempotent:true};
+    if(m.last_run_day && day<=m.last_run_day) throw conflict('Batch already processed.','DAY_SEALED');
+    if(!prev) await client.query('INSERT INTO pool_revenue_readings(market_id,day,amount_cents,source,recorded_by) VALUES($1,$2,$3,$4,$5)',
+      [marketId,day,amount,source,principal.actorId]);
+    if(signals && !sig) await client.query('INSERT INTO risk_observations(market_id,day,signals,recorded_by) VALUES($1,$2,$3,$4)',
+      [marketId,day,JSON.stringify(signals),principal.actorId]);
+    await audit(client,principal,marketId,'enterprise_day',{day,source});
+    return {day,idempotent:false};
+  });
+}
